@@ -102,6 +102,14 @@ private:
 
 }
 
+void ntfs_attrs(const std::vector<uint8_t>& rec, const std::function<void(uint32_t, const std::wstring&, const uint8_t*, uint32_t)>& fn) {
+    for_attrs(rec, fn);
+}
+
+bool ntfs_runs(const uint8_t* a, uint32_t len, uint16_t run_off, uint64_t start_vcn, std::vector<Extent>& out) {
+    return decode_runs(a, len, run_off, start_vcn, out);
+}
+
 std::shared_ptr<RawVolume> RawVolume::open(const std::wstring& device, DWORD& err) {
     HANDLE h = CreateFileW(device.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, nullptr);

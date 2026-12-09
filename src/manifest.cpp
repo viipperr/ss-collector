@@ -3,7 +3,7 @@
 #include "log.h"
 #include "sysinfo.h"
 
-const wchar_t* const kVersion = L"0.10.0";
+const wchar_t* const kVersion = L"0.11.0";
 const wchar_t* const kUrl = L"https://github.com/viipperr/ss-collector";
 
 void Manifest::finding(const std::wstring& code, const std::wstring& message) {

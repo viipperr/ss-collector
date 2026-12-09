@@ -1,5 +1,7 @@
 #include "artifacts.h"
 #include "hive.h"
+#include "i30.h"
+#include "efi.h"
 #include "json.h"
 #include "log.h"
 #include <algorithm>
@@ -760,7 +762,22 @@ void collect_system(Collect& c) {
     if (n <= 0) c.manifest.finding(L"measured_boot_missing", L"No Measured Boot logs");
     report_step(c, L"Measured Boot logs", first);
     first = c.manifest.files.size();
-    collect_file(c, win + L"\\INF\\setupapi.dev.log", L"setupapi/setupapi.dev.log", false);
+    {
+        std::vector<DirItem> inf;
+        std::vector<std::wstring> names;
+        if (list_dir(c, win + L"\\INF", inf) == 0) {
+            for (const auto& i : inf) {
+                std::wstring l = i.name;
+                std::transform(l.begin(), l.end(), l.begin(), towlower);
+                const bool log = l.size() > 4 && l.compare(l.size() - 4, 4, L".log") == 0;
+                if (!i.directory && log && (l.rfind(L"setupapi.dev", 0) == 0 || l.rfind(L"setupapi.app", 0) == 0)) names.push_back(i.name);
+            }
+        }
+        if (std::none_of(names.begin(), names.end(), [](const std::wstring& s) { return _wcsicmp(s.c_str(), L"setupapi.dev.log") == 0; }))
+            names.push_back(L"setupapi.dev.log");
+        std::sort(names.begin(), names.end());
+        for (const auto& name : names) collect_file(c, win + L"\\INF\\" + name, L"setupapi/" + name, false);
+    }
     report_step(c, L"setupapi", first);
     first = c.manifest.files.size();
     collect_tree(c, program_data + L"\\Microsoft\\Windows Defender\\Support", L"defender/Support");
@@ -796,6 +813,9 @@ void collect_system(Collect& c) {
         collect_tree(c, p.path + L"\\AppData\\Local\\CrashDumps", u + L"/CrashDumps", dumps);
     }
     report_step(c, L"User profiles (" + std::to_wstring(c.manifest.profiles.size()) + L")", first);
+
+    collect_i30(c);
+    collect_efi(c);
 
     size_t before = c.manifest.dumps.size();
     collect_tree(c, win + L"\\Minidump", L"minidump", dumps);

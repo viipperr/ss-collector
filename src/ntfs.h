@@ -1,5 +1,6 @@
 #pragma once
 #include "source.h"
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -70,6 +71,9 @@ private:
     bool is_ntfs_ = false;
     NtfsStream mft_;
 };
+
+void ntfs_attrs(const std::vector<uint8_t>& rec, const std::function<void(uint32_t type, const std::wstring& name, const uint8_t* a, uint32_t len)>& fn);
+bool ntfs_runs(const uint8_t* a, uint32_t len, uint16_t run_off, uint64_t start_vcn, std::vector<Extent>& out);
 
 std::unique_ptr<Source> open_raw_file(const std::shared_ptr<RawVolume>& v, const std::wstring& path, DWORD& err, std::wstring& error);
 std::unique_ptr<Source> open_raw_entry(const std::shared_ptr<RawVolume>& v, uint64_t entry, std::wstring& error);

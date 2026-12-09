@@ -1,4 +1,5 @@
 #include "artifacts.h"
+#include "dma.h"
 #include "espacio.h"
 #include "log.h"
 #include "sysinfo.h"
@@ -192,6 +193,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!offline.empty()) c.offline = &offline_tree;
 
     std::string procesos, drivers, servicios, tcg_log;
+    LiveDma dma;
     if (offline.empty()) {
         DWORD dbg = enable_privilege(SE_DEBUG_NAME);
         m.se_debug = dbg == ERROR_SUCCESS;
@@ -201,6 +203,8 @@ int wmain(int argc, wchar_t** argv) {
         procesos = live_processes();
         drivers = live_drivers();
         servicios = live_services();
+        log_info(L"Live state: PnP devices, disks and DMA protections");
+        dma = live_dma();
 
         log_info(L"TPM: PCR 0 to 7 and the current boot log");
         m.tpm.attempted = true;
@@ -247,6 +251,16 @@ int wmain(int argc, wchar_t** argv) {
         first = m.files.size();
         collect_memory(c, L"api:services", L"live/services.json", servicios);
         report_step(c, L"Services", first);
+        first = m.files.size();
+        collect_memory(c, L"api:pnp_devices", L"live/pnp_devices.json", dma.pnp);
+        report_step(c, L"PnP devices", first);
+        first = m.files.size();
+        collect_memory(c, L"api:disks", L"live/disks.json", dma.disks);
+        report_step(c, L"Disks", first);
+        first = m.files.size();
+        collect_memory(c, L"api:protections", L"live/protections.json", dma.protections);
+        for (const auto& [name, data] : dma.acpi) collect_memory(c, L"firmware:ACPI " + name, L"live/acpi/" + name + L".bin", data);
+        report_step(c, L"DMA protections and ACPI tables", first);
     }
 
     for (auto& v : volumes) collect_ntfs(c, v, solo_sistema);

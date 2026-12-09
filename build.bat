@@ -16,7 +16,7 @@ cl /nologo /c /MT /O2 /W1 %DEFS% /Fobuild\miniz.obj third_party\miniz\miniz.c
 if errorlevel 1 exit /b 1
 
 cl /nologo /std:c++20 /permissive- /utf-8 /MT /O2 /EHsc /W4 /wd4100 %DEFS% /Fobuild\ /Febuild\ss_collector.exe ^
-  src\main.cpp src\artifacts.cpp src\hive.cpp src\espacio.cpp src\ntfs.cpp src\snapshot.cpp src\dumps.cpp src\manifest.cpp src\sysinfo.cpp src\tpm.cpp src\source.cpp src\zipout.cpp src\log.cpp src\util.cpp ^
+  src\main.cpp src\artifacts.cpp src\i30.cpp src\efi.cpp src\dma.cpp src\hive.cpp src\espacio.cpp src\ntfs.cpp src\snapshot.cpp src\dumps.cpp src\manifest.cpp src\sysinfo.cpp src\tpm.cpp src\source.cpp src\zipout.cpp src\log.cpp src\util.cpp ^
   build\miniz.obj ^
-  advapi32.lib shell32.lib ole32.lib bcrypt.lib propsys.lib vssapi.lib ^
+  advapi32.lib shell32.lib ole32.lib bcrypt.lib propsys.lib vssapi.lib setupapi.lib cfgmgr32.lib ^
   /link /MANIFEST:EMBED /MANIFESTUAC:"level='requireAdministrator' uiAccess='false'" /DEPENDENTLOADFLAG:0x800
