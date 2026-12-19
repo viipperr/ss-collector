@@ -3,6 +3,7 @@
 #include "log.h"
 #include <algorithm>
 #include <cstring>
+#include <shlobj.h>
 
 namespace {
 
@@ -312,6 +313,35 @@ std::vector<Carpeta> folders(const Collect& c) {
     for (const auto& p : c.manifest.profiles) out.push_back({p.path + L"\\AppData\\Local\\Temp", L"Temp_" + p.zip_name});
     out.push_back({win + L"\\Temp", L"Windows_Temp"});
     out.push_back({win + L"\\Prefetch", L"Windows_Prefetch"});
+    auto add = [&](const std::wstring& path, const std::wstring& id) {
+        for (const auto& o : out)
+            if (_wcsicmp(o.path.c_str(), path.c_str()) == 0) return;
+        out.push_back({path, id});
+    };
+    for (const auto& p : c.manifest.profiles) {
+        add(p.path + L"\\Desktop", L"Desktop_" + p.zip_name);
+        add(p.path + L"\\Downloads", L"Downloads_" + p.zip_name);
+        if (c.offline || p.sid.empty()) continue;
+        const std::wstring key = p.sid + L"\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders";
+        const std::pair<const wchar_t*, const wchar_t*> shell[] = {{L"Desktop", L"Desktop_"}, {L"{374DE290-123F-4565-9164-39C4925E467B}", L"Downloads_"}};
+        for (const auto& [value, id] : shell) {
+            wchar_t buf[MAX_PATH];
+            DWORD size = sizeof(buf);
+            if (RegGetValueW(HKEY_USERS, key.c_str(), value, RRF_RT_REG_SZ, nullptr, buf, &size) == ERROR_SUCCESS && buf[0])
+                add(buf, id + p.zip_name + L"_shell");
+        }
+    }
+    std::wstring pf = c.system_root + L"\\Program Files", pf86 = c.system_root + L"\\Program Files (x86)";
+    if (!c.offline) {
+        PWSTR k = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, 0, nullptr, &k))) pf = k;
+        CoTaskMemFree(k);
+        k = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX86, 0, nullptr, &k))) pf86 = k;
+        CoTaskMemFree(k);
+    }
+    add(pf, L"Program_Files");
+    add(pf86, L"Program_Files_x86");
     return out;
 }
 

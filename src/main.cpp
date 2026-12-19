@@ -192,7 +192,7 @@ int wmain(int argc, wchar_t** argv) {
     Collect c{zip, m, offline.empty() ? std::wstring(win_dir, 2) : m.offline_target, L"", &volumes};
     if (!offline.empty()) c.offline = &offline_tree;
 
-    std::string procesos, drivers, servicios, tcg_log;
+    std::string procesos, drivers, servicios, tcg_log, tpm_identity;
     LiveDma dma;
     if (offline.empty()) {
         DWORD dbg = enable_privilege(SE_DEBUG_NAME);
@@ -203,10 +203,12 @@ int wmain(int argc, wchar_t** argv) {
         procesos = live_processes();
         drivers = live_drivers();
         servicios = live_services();
-        log_info(L"Live state: PnP devices, disks and DMA protections");
+        log_info(L"Live state: PnP devices, disks, DMA protections, hardware and Secure Boot");
+        DWORD env = enable_privilege(SE_SYSTEM_ENVIRONMENT_NAME);
+        if (env != ERROR_SUCCESS) log_warn(L"Could not enable SeSystemEnvironmentPrivilege: " + win32_message(env));
         dma = live_dma();
 
-        log_info(L"TPM: PCR 0 to 7 and the current boot log");
+        log_info(L"TPM: PCR 0 to 23 and the current boot log");
         m.tpm.attempted = true;
         m.tpm.first = read_pcrs();
         if (!m.tpm.first.ok) m.finding(L"tpm_unreadable", L"Could not read the PCRs: " + m.tpm.first.error);
@@ -214,6 +216,7 @@ int wmain(int argc, wchar_t** argv) {
         if (m.tpm.log_ok) m.tpm.log_size = tcg_log.size();
         else m.finding(L"tcg_log_unreadable", L"Could not read the current boot log: " + m.tpm.log_error);
         m.tpm.boot = read_boot_info(tcg_log);
+        tpm_identity = tpm_identity_json();
     }
 
     vss_list_before(c);
@@ -261,6 +264,13 @@ int wmain(int argc, wchar_t** argv) {
         collect_memory(c, L"api:protections", L"live/protections.json", dma.protections);
         for (const auto& [name, data] : dma.acpi) collect_memory(c, L"firmware:ACPI " + name, L"live/acpi/" + name + L".bin", data);
         report_step(c, L"DMA protections and ACPI tables", first);
+        first = m.files.size();
+        collect_memory(c, L"api:hardware", L"live/hardware.json", dma.hardware);
+        report_step(c, L"Hardware (SMBIOS and registry)", first);
+        first = m.files.size();
+        collect_memory(c, L"api:secure_boot", L"live/secureboot.json", dma.secure_boot);
+        for (const auto& [name, data] : dma.secure_boot_vars) collect_memory(c, L"firmware:UEFI " + name, L"live/secureboot/" + name + L".bin", data);
+        report_step(c, L"Secure Boot (UEFI variables and state)", first);
     }
 
     for (auto& v : volumes) collect_ntfs(c, v, solo_sistema);
@@ -281,9 +291,10 @@ int wmain(int argc, wchar_t** argv) {
         if (!m.tpm.last.ok && m.tpm.first.ok) m.finding(L"tpm_unreadable", L"Could not read the PCRs again: " + m.tpm.last.error);
         for (size_t i = 0; i < m.tpm.first.banks.size() && i < m.tpm.last.banks.size(); i++) {
             if (pcrs_changed(m.tpm.first.banks[i], m.tpm.last.banks[i]))
-                m.finding(L"pcrs_changed", L"PCRs 0 to 7 of bank " + m.tpm.first.banks[i].name + L" changed during the collection");
+                m.finding(L"pcrs_changed", L"PCRs 0 to 23 of bank " + m.tpm.first.banks[i].name + L" changed during the collection");
         }
         if (m.tpm.first.ok || m.tpm.last.ok) collect_memory(c, L"api:pcr", L"tpm/pcr.json", pcr_json(m.tpm.first, m.tpm.last));
+        collect_memory(c, L"api:tpm_identity", L"tpm/ek.json", tpm_identity);
         report_step(c, L"TPM", first);
     }
 

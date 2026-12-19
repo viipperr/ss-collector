@@ -33,4 +33,6 @@ BootInfo read_boot_info(const std::string& current_log);
 std::string pcr_json(const PcrRead& first, const PcrRead& last);
 bool pcrs_changed(const PcrBank& a, const PcrBank& b);
 
+std::string tpm_identity_json();
+
 extern const wchar_t* const kPcrUnsignedNote;

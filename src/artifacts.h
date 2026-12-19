@@ -41,6 +41,7 @@ struct TreeOpts {
     const wchar_t* only_ext = nullptr;
     bool dumps_only = false;
     bool skip_dumps = false;
+    uint64_t max_size = 0;
     std::vector<std::wstring> critical_names;
 };
 

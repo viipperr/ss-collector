@@ -1,6 +1,8 @@
 #include "tpm.h"
 #include "json.h"
 #include <winevt.h>
+#include <algorithm>
+#include <map>
 
 const wchar_t* const kPcrUnsignedNote = L"The PCR read is not signed (no TPM2_Quote): a kernel driver could fake it.";
 
@@ -10,7 +12,7 @@ const uint16_t kStNoSessions = 0x8001;
 const uint32_t kCcGetCapability = 0x17A, kCcPcrRead = 0x17E, kCapPcrs = 5;
 const UINT32 kTcgLogSrtmCurrent = 0, kTcgLogSrtmBoot = 2;
 const UINT32 kPriorityNormal = 200;
-const int kPcrCount = 8;
+const int kPcrCount = 24;
 
 struct ContextParams {
     UINT32 version;
@@ -185,16 +187,14 @@ bool read_bank(Session& s, uint16_t alg, PcrBank& bank, std::wstring& error) {
     bank.values.assign(kPcrCount, L"");
     int pending = kPcrCount;
     while (pending > 0) {
-        uint8_t mask = 0;
+        uint8_t mask[3] = {0, 0, 0};
         for (int i = 0; i < kPcrCount; i++)
-            if (bank.values[i].empty()) mask |= (uint8_t)(1 << i);
+            if (bank.values[i].empty()) mask[i / 8] |= (uint8_t)(1 << (i % 8));
         std::string body, resp;
         put32(body, 1);
         put16(body, alg);
         body += (char)3;
-        body += (char)mask;
-        body += (char)0;
-        body += (char)0;
+        for (uint8_t m : mask) body += (char)m;
         if (!s.command(kCcPcrRead, body, resp, error)) return false;
         Reader rd(resp, 0);
         uint32_t counter, nsel;
@@ -375,4 +375,197 @@ std::string pcr_json(const PcrRead& first, const PcrRead& last) {
 
 bool pcrs_changed(const PcrBank& a, const PcrBank& b) {
     return a.values != b.values;
+}
+
+namespace {
+const uint32_t kCcReadPublic = 0x173, kCapHandles = 1, kCapTpmProperties = 6;
+const uint32_t kEkRsa = 0x81010001, kEkEcc = 0x81010002, kNvEkCertRsa = 0x01C00002, kNvEkCertEcc = 0x01C0000A;
+
+bool list_handles(Session& s, uint32_t first, std::vector<uint32_t>& out, std::wstring& error) {
+    uint32_t start = first;
+    for (int round = 0; round < 64; round++) {
+        std::string body, resp;
+        put32(body, kCapHandles);
+        put32(body, start);
+        put32(body, 128);
+        if (!s.command(kCcGetCapability, body, resp, error)) return false;
+        Reader rd(resp, 0);
+        uint8_t more;
+        uint32_t cap, count;
+        if (!rd.u8(more) || !rd.u32(cap) || !rd.u32(count)) {
+            error = L"Unreadable handle list";
+            return false;
+        }
+        uint32_t h = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            if (!rd.u32(h)) {
+                error = L"Unreadable handle list";
+                return false;
+            }
+            if ((h & 0xFF000000) != (first & 0xFF000000)) return true;
+            out.push_back(h);
+        }
+        if (!more || !count) return true;
+        start = h + 1;
+    }
+    return true;
+}
+
+std::wstring hex32w(uint32_t v) {
+    wchar_t b[12];
+    swprintf(b, 12, L"0x%08X", v);
+    return b;
+}
+
+void write_public(Json& j, const std::string& area) {
+    Reader rd(area, 0);
+    uint16_t type, name_alg, sym, scheme;
+    uint32_t attrs;
+    uint16_t pol_size;
+    std::string pol;
+    if (!rd.u16(type) || !rd.u16(name_alg) || !rd.u32(attrs) || !rd.u16(pol_size) || !rd.bytes(pol_size, pol) || !rd.u16(sym)) {
+        j.str("parse_error", L"Unreadable public area");
+        return;
+    }
+    j.str("type", type == 0x0001 ? L"rsa" : type == 0x0023 ? L"ecc" : hex_str(type));
+    j.str("name_alg", alg_name(name_alg) ? alg_name(name_alg) : hex_str(name_alg));
+    j.str("object_attributes", hex32w(attrs));
+    j.str("auth_policy", to_hex(pol));
+    uint16_t x16;
+    if (sym != 0x0010 && (!rd.u16(x16) || !rd.u16(x16))) return;
+    if (!rd.u16(scheme) || (scheme != 0x0010 && !rd.u16(x16))) return;
+    if (type == 0x0001) {
+        uint16_t bits, n;
+        uint32_t exp;
+        std::string mod;
+        if (!rd.u16(bits) || !rd.u32(exp) || !rd.u16(n) || !rd.bytes(n, mod)) {
+            j.str("parse_error", L"Unreadable RSA parameters");
+            return;
+        }
+        j.num("key_bits", bits);
+        j.num("exponent", exp ? exp : 65537);
+        j.str("modulus", to_hex(mod));
+    } else if (type == 0x0023) {
+        uint16_t curve, kdf, nx, ny;
+        std::string x, y;
+        if (!rd.u16(curve) || !rd.u16(kdf) || (kdf != 0x0010 && !rd.u16(x16)) || !rd.u16(nx) || !rd.bytes(nx, x) || !rd.u16(ny) || !rd.bytes(ny, y)) {
+            j.str("parse_error", L"Unreadable ECC parameters");
+            return;
+        }
+        j.str("curve", hex_str(curve));
+        j.str("x", to_hex(x));
+        j.str("y", to_hex(y));
+    }
+}
+
+void write_ek(Json& j, Session& s, uint32_t handle, const std::vector<uint32_t>& persistent) {
+    j.str("handle", hex32w(handle));
+    if (std::find(persistent.begin(), persistent.end(), handle) == persistent.end()) {
+        j.boolean("present", false);
+        j.str("note", L"Not persistent: it is not read (it would have to be created, and the collector does not create anything in the TPM)");
+        return;
+    }
+    std::string body, resp;
+    std::wstring error;
+    put32(body, handle);
+    if (!s.command(kCcReadPublic, body, resp, error)) {
+        j.boolean("present", true);
+        j.str("error", error);
+        return;
+    }
+    Reader rd(resp, 0);
+    uint16_t n;
+    std::string area, name, qname;
+    if (!rd.u16(n) || !rd.bytes(n, area) || !rd.u16(n) || !rd.bytes(n, name) || !rd.u16(n) || !rd.bytes(n, qname)) {
+        j.boolean("present", true);
+        j.str("error", L"Unreadable ReadPublic response");
+        return;
+    }
+    j.boolean("present", true);
+    j.str("public_area", to_hex(area));
+    j.str("name", to_hex(name));
+    j.str("qualified_name", to_hex(qname));
+    write_public(j, area);
+}
+}
+
+std::string tpm_identity_json() {
+    Json j;
+    j.begin_obj();
+    j.time("taken_utc", now_ft());
+    j.str("source", L"TPM2_GetCapability and TPM2_ReadPublic through TBS");
+    Session s;
+    std::wstring error;
+    if (!s.open(error)) {
+        j.str("error", error);
+        j.end_obj();
+        return j.text();
+    }
+    std::string body, resp;
+    put32(body, kCapTpmProperties);
+    put32(body, 0x100);
+    put32(body, 13);
+    std::map<uint32_t, uint32_t> props;
+    if (!s.command(kCcGetCapability, body, resp, error)) {
+        j.str("properties_error", error);
+    } else {
+        Reader rd(resp, 0);
+        uint8_t more;
+        uint32_t cap, count;
+        if (rd.u8(more) && rd.u32(cap) && rd.u32(count)) {
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t id, v;
+                if (!rd.u32(id) || !rd.u32(v)) break;
+                props[id] = v;
+            }
+        }
+    }
+    auto chars = [&](std::initializer_list<uint32_t> ids) {
+        std::wstring out;
+        for (uint32_t id : ids) {
+            auto it = props.find(id);
+            if (it == props.end()) continue;
+            for (int sh = 24; sh >= 0; sh -= 8) {
+                const wchar_t ch = (wchar_t)((it->second >> sh) & 0xFF);
+                if (ch >= 0x20 && ch < 0x7F) out += ch;
+            }
+        }
+        return out;
+    };
+    j.begin_obj("properties");
+    for (const auto& [id, v] : props) j.str(utf8(hex32w(id)).c_str(), hex32w(v));
+    j.end_obj();
+    j.str("family", chars({0x100}));
+    if (props.count(0x105)) j.str("manufacturer_id", hex32w(props[0x105]));
+    j.str("manufacturer", chars({0x105}));
+    j.str("vendor_string", chars({0x106, 0x107, 0x108, 0x109}));
+    if (props.count(0x10B) && props.count(0x10C)) {
+        const uint32_t a = props[0x10B], b = props[0x10C];
+        j.str("firmware_version", std::to_wstring(a >> 16) + L"." + std::to_wstring(a & 0xFFFF) + L"." + std::to_wstring(b >> 16) + L"." + std::to_wstring(b & 0xFFFF));
+    }
+
+    std::vector<uint32_t> persistent, nv;
+    std::wstring herr, nerr;
+    const bool hok = list_handles(s, 0x81000000, persistent, herr);
+    const bool nok = list_handles(s, 0x01000000, nv, nerr);
+    j.begin_arr("persistent_handles");
+    for (uint32_t h : persistent) j.str(nullptr, hex32w(h));
+    j.end_arr();
+    if (!hok) j.str("persistent_handles_error", herr);
+    j.begin_arr("nv_indices");
+    for (uint32_t h : nv) j.str(nullptr, hex32w(h));
+    j.end_arr();
+    if (!nok) j.str("nv_indices_error", nerr);
+    j.begin_obj("ek_certificate_in_nv");
+    j.boolean("rsa_0x01C00002", std::find(nv.begin(), nv.end(), kNvEkCertRsa) != nv.end());
+    j.boolean("ecc_0x01C0000A", std::find(nv.begin(), nv.end(), kNvEkCertEcc) != nv.end());
+    j.end_obj();
+    j.begin_obj("ek_rsa");
+    write_ek(j, s, kEkRsa, persistent);
+    j.end_obj();
+    j.begin_obj("ek_ecc");
+    write_ek(j, s, kEkEcc, persistent);
+    j.end_obj();
+    j.end_obj();
+    return j.text();
 }

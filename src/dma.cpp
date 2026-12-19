@@ -16,12 +16,13 @@ typedef LONG(NTAPI* NtQuerySystemInformation_t)(ULONG, PVOID, ULONG, PULONG);
 
 const LONG kInfoLengthMismatch = (LONG)0xC0000004;
 const ULONG kSystemCodeIntegrityInformation = 103;
+const ULONG kSystemSecureBootInformation = 145;
 const ULONG kSystemIsolatedUserModeInformation = 165;
 const ULONG kSystemDmaGuardPolicyInformation = 202;
 const DWORD kAcpi = 0x41435049;
 const DWORD kRsmb = 0x52534D42;
 
-const wchar_t* const kEnumerators[] = {L"PCI", L"USB", L"USBSTOR", L"DISPLAY", L"SCSI", L"NVME", L"STORAGE"};
+const wchar_t* const kEnumerators[] = {L"PCI", L"USB", L"USBSTOR", L"DISPLAY", L"SCSI", L"NVME", L"STORAGE", L"ACPI", L"ROOT"};
 
 const GUID kDiskInterface = {0x53F56307, 0xB6BF, 0x11D0, {0x94, 0xF2, 0x00, 0xA0, 0xC9, 0x1E, 0xFB, 0x8B}};
 
@@ -607,30 +608,70 @@ struct Smbios {
     std::wstring bios_vendor, bios_version, bios_date, board_maker, board_product, board_version;
 };
 
-Smbios read_smbios(std::wstring& error) {
-    Smbios s;
+struct SmbiosTable {
+    bool ok = false;
+    uint8_t major = 0, minor = 0;
+    std::vector<uint8_t> raw;
+};
+
+SmbiosTable read_smbios_table(std::wstring& error) {
+    SmbiosTable t;
     const UINT n = GetSystemFirmwareTable(kRsmb, 0, nullptr, 0);
     if (!n) {
         error = win32_message(GetLastError());
-        return s;
+        return t;
     }
     std::vector<uint8_t> b(n);
     if (GetSystemFirmwareTable(kRsmb, 0, b.data(), n) != n || n < 8) {
         error = win32_message(GetLastError());
-        return s;
+        return t;
     }
-    s.ok = true;
-    s.major = b[1];
-    s.minor = b[2];
+    t.ok = true;
+    t.major = b[1];
+    t.minor = b[2];
     uint32_t len = 0;
     memcpy(&len, b.data() + 4, 4);
-    const uint8_t* d = b.data() + 8;
-    const size_t size = std::min<size_t>(len, n - 8);
+    t.raw.assign(b.begin() + 8, b.begin() + 8 + std::min<size_t>(len, n - 8));
+    return t;
+}
+
+struct SmbiosStruct {
+    uint8_t type = 0;
+    uint16_t handle = 0;
+    const uint8_t* f = nullptr;
+    size_t flen = 0;
+    std::vector<std::string> strs;
+    std::wstring str(size_t off) const {
+        if (off >= flen) return {};
+        const uint8_t i = f[off];
+        return i && i <= strs.size() ? widen_acp(strs[i - 1].c_str()) : std::wstring();
+    }
+    bool has(size_t off, size_t n) const { return off + n <= flen; }
+    uint8_t u8(size_t off) const { return has(off, 1) ? f[off] : 0; }
+    uint16_t u16(size_t off) const {
+        uint16_t v = 0;
+        if (has(off, 2)) memcpy(&v, f + off, 2);
+        return v;
+    }
+    uint32_t u32(size_t off) const {
+        uint32_t v = 0;
+        if (has(off, 4)) memcpy(&v, f + off, 4);
+        return v;
+    }
+};
+
+std::vector<SmbiosStruct> smbios_structs(const std::vector<uint8_t>& raw) {
+    std::vector<SmbiosStruct> out;
+    const uint8_t* d = raw.data();
+    const size_t size = raw.size();
     for (size_t p = 0; p + 4 <= size;) {
-        const uint8_t type = d[p], flen = d[p + 1];
-        if (flen < 4 || p + flen > size) break;
-        std::vector<std::string> strs;
-        size_t q = p + flen;
+        SmbiosStruct st;
+        st.type = d[p];
+        st.flen = d[p + 1];
+        if (st.flen < 4 || p + st.flen > size) break;
+        memcpy(&st.handle, d + p + 2, 2);
+        st.f = d + p;
+        size_t q = p + st.flen;
         while (q < size) {
             size_t e = q;
             while (e < size && d[e]) e++;
@@ -638,29 +679,226 @@ Smbios read_smbios(std::wstring& error) {
                 q++;
                 break;
             }
-            strs.emplace_back((const char*)d + q, e - q);
+            st.strs.emplace_back((const char*)d + q, e - q);
             q = e + 1;
         }
-        if (strs.empty()) q = p + flen + 2;
-        auto str = [&](size_t off) -> std::wstring {
-            if (off >= flen) return {};
-            const uint8_t i = d[p + off];
-            return i && i <= strs.size() ? widen_acp(strs[i - 1].c_str()) : std::wstring();
-        };
-        if (type == 0 && s.bios_vendor.empty()) {
-            s.bios_vendor = str(4);
-            s.bios_version = str(5);
-            s.bios_date = str(8);
-        } else if (type == 2 && s.board_maker.empty()) {
-            s.board_maker = str(4);
-            s.board_product = str(5);
-            s.board_version = str(6);
-        } else if (type == 127) {
-            break;
-        }
+        if (st.strs.empty()) q = p + st.flen + 2;
+        const bool end = st.type == 127;
+        out.push_back(std::move(st));
+        if (end) break;
         p = q;
     }
+    return out;
+}
+
+Smbios read_smbios(std::wstring& error) {
+    Smbios s;
+    const SmbiosTable t = read_smbios_table(error);
+    if (!t.ok) return s;
+    s.ok = true;
+    s.major = t.major;
+    s.minor = t.minor;
+    for (const auto& st : smbios_structs(t.raw)) {
+        if (st.type == 0 && s.bios_vendor.empty()) {
+            s.bios_vendor = st.str(4);
+            s.bios_version = st.str(5);
+            s.bios_date = st.str(8);
+        } else if (st.type == 2 && s.board_maker.empty()) {
+            s.board_maker = st.str(4);
+            s.board_product = st.str(5);
+            s.board_version = st.str(6);
+        }
+    }
     return s;
+}
+
+std::wstring smbios_uuid(const SmbiosStruct& st) {
+    if (!st.has(8, 16)) return {};
+    const uint8_t* u = st.f + 8;
+    wchar_t buf[40];
+    swprintf(buf, 40, L"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X", u[3], u[2], u[1], u[0], u[5], u[4], u[7], u[6], u[8], u[9],
+             u[10], u[11], u[12], u[13], u[14], u[15]);
+    return buf;
+}
+
+void reg_values_json(Json& j, HKEY h) {
+    j.begin_arr("values");
+    for (DWORD i = 0;; i++) {
+        wchar_t name[16384];
+        DWORD nlen = 16384, type = 0, dlen = 0;
+        LONG r = RegEnumValueW(h, i, name, &nlen, nullptr, &type, nullptr, &dlen);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS && r != ERROR_MORE_DATA) break;
+        std::vector<uint8_t> data(dlen + 4, 0);
+        nlen = 16384;
+        if (RegEnumValueW(h, i, name, &nlen, nullptr, &type, data.data(), &dlen) != ERROR_SUCCESS) continue;
+        j.begin_obj();
+        j.str("name", name);
+        j.num("type", type);
+        if ((type == REG_SZ || type == REG_EXPAND_SZ) && dlen >= 2) {
+            j.str("data", std::wstring((const wchar_t*)data.data(), wcsnlen((const wchar_t*)data.data(), dlen / 2)));
+        } else if (type == REG_MULTI_SZ) {
+            j.begin_arr("data");
+            const wchar_t* w = (const wchar_t*)data.data();
+            const size_t n = dlen / 2;
+            for (size_t k = 0; k < n && w[k];) {
+                const size_t l = wcsnlen(w + k, n - k);
+                j.str(nullptr, std::wstring(w + k, l));
+                k += l + 1;
+            }
+            j.end_arr();
+        } else if (type == REG_DWORD && dlen == 4) {
+            uint32_t v;
+            memcpy(&v, data.data(), 4);
+            j.num("data", v);
+        } else if (type == REG_QWORD && dlen == 8) {
+            uint64_t v;
+            memcpy(&v, data.data(), 8);
+            j.num("data", v);
+        } else {
+            j.str("data", hex_bytes(data.data(), dlen));
+        }
+        j.end_obj();
+    }
+    j.end_arr();
+}
+
+void reg_tree_json(Json& j, HKEY parent, const std::wstring& path, const std::wstring& name) {
+    HKEY h;
+    LONG r = RegOpenKeyExW(parent, path.c_str(), 0, KEY_READ, &h);
+    j.begin_obj();
+    j.str("key", name);
+    if (r != ERROR_SUCCESS) {
+        j.str("error", win32_message(r));
+        j.end_obj();
+        return;
+    }
+    FILETIME ft{};
+    RegQueryInfoKeyW(h, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &ft);
+    j.time("last_write_utc", ft);
+    reg_values_json(j, h);
+    std::vector<std::wstring> subs;
+    for (DWORD i = 0;; i++) {
+        wchar_t sub[256];
+        DWORD n = 256;
+        if (RegEnumKeyExW(h, i, sub, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        subs.push_back(sub);
+    }
+    j.begin_arr("subkeys");
+    for (const auto& s : subs) reg_tree_json(j, h, s, s);
+    j.end_arr();
+    RegCloseKey(h);
+    j.end_obj();
+}
+
+std::string hardware_json() {
+    Json j;
+    j.begin_obj();
+    j.time("taken_utc", now_ft());
+    std::wstring error;
+    const SmbiosTable t = read_smbios_table(error);
+    j.begin_obj("smbios");
+    j.str("source", L"GetSystemFirmwareTable RSMB");
+    if (!t.ok) {
+        j.str("error", error);
+    } else {
+        j.str("version", std::to_wstring(t.major) + L"." + std::to_wstring(t.minor));
+        const auto all = smbios_structs(t.raw);
+        auto head = [&](const SmbiosStruct& st) {
+            j.num("handle", st.handle);
+            j.num("length", st.flen);
+        };
+        j.begin_arr("system");
+        for (const auto& st : all) {
+            if (st.type != 1) continue;
+            j.begin_obj();
+            head(st);
+            j.str("manufacturer", st.str(4));
+            j.str("product", st.str(5));
+            j.str("version", st.str(6));
+            j.str("serial", st.str(7));
+            j.str("uuid", smbios_uuid(st));
+            if (st.has(0x18, 1)) j.num("wake_up_type", st.u8(0x18));
+            j.str("sku", st.str(0x19));
+            j.str("family", st.str(0x1A));
+            j.end_obj();
+        }
+        j.end_arr();
+        j.begin_arr("baseboard");
+        for (const auto& st : all) {
+            if (st.type != 2) continue;
+            j.begin_obj();
+            head(st);
+            j.str("manufacturer", st.str(4));
+            j.str("product", st.str(5));
+            j.str("version", st.str(6));
+            j.str("serial", st.str(7));
+            j.str("asset_tag", st.str(8));
+            j.str("location_in_chassis", st.str(0x0A));
+            if (st.has(0x0D, 1)) j.num("board_type", st.u8(0x0D));
+            j.end_obj();
+        }
+        j.end_arr();
+        j.begin_arr("processors");
+        for (const auto& st : all) {
+            if (st.type != 4) continue;
+            j.begin_obj();
+            head(st);
+            j.str("socket", st.str(4));
+            j.num("processor_type", st.u8(5));
+            j.num("family", st.u8(6) == 0xFE && st.has(0x28, 2) ? st.u16(0x28) : st.u8(6));
+            j.str("manufacturer", st.str(7));
+            if (st.has(8, 8)) {
+                wchar_t id[20];
+                swprintf(id, 20, L"%08X%08X", st.u32(12), st.u32(8));
+                j.str("processor_id", id);
+            }
+            j.str("version", st.str(0x10));
+            j.num("external_clock_mhz", st.u16(0x12));
+            j.num("max_speed_mhz", st.u16(0x14));
+            j.num("current_speed_mhz", st.u16(0x16));
+            j.num("status", st.u8(0x18));
+            j.str("serial", st.str(0x20));
+            j.str("asset_tag", st.str(0x21));
+            j.str("part_number", st.str(0x22));
+            if (st.has(0x23, 3)) {
+                j.num("core_count", st.u8(0x23) == 0xFF && st.has(0x2A, 2) ? st.u16(0x2A) : st.u8(0x23));
+                j.num("core_enabled", st.u8(0x24) == 0xFF && st.has(0x2C, 2) ? st.u16(0x2C) : st.u8(0x24));
+                j.num("thread_count", st.u8(0x25) == 0xFF && st.has(0x2E, 2) ? st.u16(0x2E) : st.u8(0x25));
+            }
+            j.end_obj();
+        }
+        j.end_arr();
+        j.begin_arr("memory");
+        for (const auto& st : all) {
+            if (st.type != 17) continue;
+            j.begin_obj();
+            head(st);
+            const uint16_t sz = st.u16(0x0C);
+            if (sz == 0xFFFF || !st.has(0x0C, 2)) j.null("size_mb");
+            else if (sz == 0x7FFF && st.has(0x1C, 4)) j.num("size_mb", st.u32(0x1C) & 0x7FFFFFFF);
+            else if (sz & 0x8000) j.num("size_mb", (sz & 0x7FFF) / 1024);
+            else j.num("size_mb", sz);
+            j.num("form_factor", st.u8(0x0E));
+            j.str("device_locator", st.str(0x10));
+            j.str("bank_locator", st.str(0x11));
+            j.num("memory_type", st.u8(0x12));
+            j.num("speed_mts", st.u16(0x15));
+            j.str("manufacturer", st.str(0x17));
+            j.str("serial", st.str(0x18));
+            j.str("asset_tag", st.str(0x19));
+            j.str("part_number", st.str(0x1A));
+            if (st.has(0x20, 2)) j.num("configured_speed_mts", st.u16(0x20));
+            j.end_obj();
+        }
+        j.end_arr();
+    }
+    j.end_obj();
+    j.begin_arr("registry");
+    reg_tree_json(j, HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System", L"HKLM\\HARDWARE\\DESCRIPTION\\System");
+    j.end_arr();
+    j.end_obj();
+    return j.text();
 }
 
 std::string protections_json(std::vector<std::pair<std::wstring, std::string>>& acpi_out) {
@@ -716,7 +954,7 @@ std::string protections_json(std::vector<std::pair<std::wstring, std::string>>& 
         j.begin_arr("tables");
         for (DWORD id : ids) j.str(nullptr, widen_acp(std::string((const char*)&id, 4).c_str()));
         j.end_arr();
-        for (const char* sig : {"DMAR", "IVRS"}) {
+        for (const char* sig : {"DMAR", "IVRS", "TPM2"}) {
             DWORD id = 0;
             memcpy(&id, sig, 4);
             const bool listed = std::find(ids.begin(), ids.end(), id) != ids.end();
@@ -764,6 +1002,63 @@ std::string protections_json(std::vector<std::pair<std::wstring, std::string>>& 
     return j.text();
 }
 
+std::string secure_boot_json(std::vector<std::pair<std::wstring, std::string>>& vars) {
+    Json j;
+    j.begin_obj();
+    j.time("taken_utc", now_ft());
+
+    std::vector<uint8_t> b(2, 0);
+    ULONG rl = 0;
+    LONG st = query_info(kSystemSecureBootInformation, b, rl);
+    j.begin_obj("secure_boot_information");
+    write_query(j, kSystemSecureBootInformation, L"SystemSecureBootInformation", st, rl, b);
+    if (st == 0 && rl >= 2) {
+        j.boolean("enabled", b[0] != 0);
+        j.boolean("capable", b[1] != 0);
+    }
+    j.end_obj();
+
+    const wchar_t* const kGlobal = L"{8BE4DF61-93CA-11D2-AA0D-00E098032B8C}";
+    const wchar_t* const kDb = L"{D719B2CB-3D3A-4596-A3BC-DAD00E67656F}";
+    const std::pair<const wchar_t*, const wchar_t*> names[] = {{L"SecureBoot", kGlobal}, {L"SetupMode", kGlobal}, {L"PK", kGlobal},
+                                                                {L"KEK", kGlobal},        {L"db", kDb},             {L"dbx", kDb}};
+    j.begin_arr("uefi_variables");
+    for (const auto& [name, guid] : names) {
+        j.begin_obj();
+        j.str("name", name);
+        j.str("guid", guid);
+        std::string data(64 * 1024, '\0');
+        DWORD attr = 0, n = 0;
+        for (;;) {
+            n = GetFirmwareEnvironmentVariableExW(name, guid, data.data(), (DWORD)data.size(), &attr);
+            if (n || GetLastError() != ERROR_INSUFFICIENT_BUFFER || data.size() >= 4 * 1024 * 1024) break;
+            data.resize(data.size() * 4);
+        }
+        if (!n) {
+            const DWORD err = GetLastError();
+            j.boolean("present", false);
+            j.num("win32_error", err);
+            j.str("error", win32_message(err));
+        } else {
+            data.resize(n);
+            j.boolean("present", true);
+            j.num("size", n);
+            j.str("attributes", hex32(attr));
+            if (n == 1) j.num("value", (uint8_t)data[0]);
+            j.str("file", std::wstring(L"live/secureboot/") + name + L".bin");
+            vars.push_back({name, std::move(data)});
+        }
+        j.end_obj();
+    }
+    j.end_arr();
+
+    j.begin_arr("registry");
+    reg_tree_json(j, HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State", L"HKLM\\SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State");
+    j.end_arr();
+    j.end_obj();
+    return j.text();
+}
+
 }
 
 LiveDma live_dma() {
@@ -771,5 +1066,7 @@ LiveDma live_dma() {
     d.pnp = pnp_json();
     d.disks = disks_json();
     d.protections = protections_json(d.acpi);
+    d.hardware = hardware_json();
+    d.secure_boot = secure_boot_json(d.secure_boot_vars);
     return d;
 }

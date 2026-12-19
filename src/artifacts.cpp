@@ -1,4 +1,5 @@
 #include "artifacts.h"
+#include "dlls.h"
 #include "hive.h"
 #include "i30.h"
 #include "efi.h"
@@ -471,6 +472,16 @@ long long collect_tree(Collect& c, const std::wstring& dir, const std::wstring& 
             d.size = i.size;
             d.modified = i.modified;
             c.manifest.dumps.push_back(d);
+        } else if (!opts.dumps_only && opts.max_size && i.size > opts.max_size && (!opts.only_ext || has_ext(i.name, opts.only_ext))) {
+            if (c.medir) continue;
+            FileRecord r;
+            r.source = path;
+            r.method = method;
+            r.source_size = i.size;
+            r.status = L"skipped";
+            r.message = L"Larger than " + std::to_wstring(opts.max_size / (1024 * 1024)) + L" MB: not copied";
+            log_info(path + L": " + r.message);
+            c.manifest.files.push_back(r);
         } else if (!opts.dumps_only && (!opts.only_ext || has_ext(i.name, opts.only_ext))) {
             bool critical = false;
             for (const auto& k : opts.critical_names) critical |= _wcsicmp(k.c_str(), i.name.c_str()) == 0;
@@ -699,6 +710,203 @@ static void load_profiles_offline(Collect& c) {
     }
 }
 
+namespace {
+bool name_ends(const std::wstring& s, const wchar_t* suf) {
+    const size_t n = wcslen(suf);
+    return s.size() >= n && _wcsicmp(s.c_str() + s.size() - n, suf) == 0;
+}
+bool name_starts(const std::wstring& s, const wchar_t* pre) { return _wcsnicmp(s.c_str(), pre, wcslen(pre)) == 0; }
+bool anydesk_log(const std::wstring& n) {
+    std::wstring l = n;
+    std::transform(l.begin(), l.end(), l.begin(), towlower);
+    return l.find(L".trace") != std::wstring::npos || name_ends(l, L"_trace.txt");
+}
+bool rustdesk_log(const std::wstring& n) { return name_ends(n, L".log"); }
+bool teamviewer_log(const std::wstring& n) { return name_ends(n, L".log") || (name_starts(n, L"Connections") && name_ends(n, L".txt")); }
+bool parsec_log(const std::wstring& n) { return name_starts(n, L"log"); }
+
+long long collect_matching(Collect& c, const std::wstring& dir, const std::wstring& zip_prefix, bool (*want)(const std::wstring&), bool recursive) {
+    std::vector<DirItem> items;
+    DWORD err = list_dir(c, dir, items);
+    if (err) {
+        if (not_found(err)) return -2;
+        FileRecord r;
+        r.source = dir;
+        r.method = c.in_shadow ? L"vss" : c.offline ? L"raw" : L"direct";
+        r.win32_error = err;
+        r.status = L"error";
+        r.message = L"Could not list the folder: " + win32_message(err);
+        log_warn(dir + L": " + r.message);
+        c.manifest.files.push_back(r);
+        return -1;
+    }
+    long long n = 0;
+    for (const auto& i : items) {
+        if (i.reparse) continue;
+        const std::wstring path = dir + L"\\" + i.name, entry = zip_prefix + L"/" + i.name;
+        if (i.directory) {
+            if (!recursive) continue;
+            long long sub = collect_matching(c, path, entry, want, true);
+            if (sub > 0) n += sub;
+        } else if (want(i.name)) {
+            collect_file(c, path, entry, false);
+            n++;
+        }
+    }
+    return n;
+}
+
+struct RemoteRoots {
+    std::wstring program_data, program_files, program_files_x86;
+    std::vector<std::pair<std::wstring, std::wstring>> profiles;
+};
+
+void collect_remote_logs(Collect& c, const RemoteRoots& r, const std::wstring& prefix) {
+    struct Place {
+        std::wstring dir, zip;
+        bool (*want)(const std::wstring&);
+        bool recursive;
+    };
+    struct Tool {
+        const wchar_t* name;
+        std::vector<Place> places;
+    };
+    Tool tools[4] = {{L"AnyDesk", {}}, {L"RustDesk", {}}, {L"TeamViewer", {}}, {L"Parsec", {}}};
+    tools[0].places.push_back({r.program_data + L"\\AnyDesk", L"ProgramData", anydesk_log, false});
+    tools[2].places.push_back({r.program_files + L"\\TeamViewer", L"Program Files", teamviewer_log, false});
+    if (!r.program_files_x86.empty()) tools[2].places.push_back({r.program_files_x86 + L"\\TeamViewer", L"Program Files (x86)", teamviewer_log, false});
+    tools[3].places.push_back({r.program_data + L"\\Parsec", L"ProgramData", parsec_log, false});
+    for (const auto& [path, zip] : r.profiles) {
+        const std::wstring roaming = path + L"\\AppData\\Roaming", z = L"users/" + zip;
+        tools[0].places.push_back({roaming + L"\\AnyDesk", z, anydesk_log, false});
+        tools[1].places.push_back({roaming + L"\\RustDesk\\log", z, rustdesk_log, true});
+        tools[2].places.push_back({roaming + L"\\TeamViewer", z, teamviewer_log, false});
+        tools[3].places.push_back({roaming + L"\\Parsec", z, parsec_log, false});
+    }
+    for (const auto& t : tools) {
+        long long files = 0;
+        int folders = 0;
+        for (const auto& p : t.places) {
+            long long n = collect_matching(c, p.dir, prefix + L"remote/" + t.name + L"/" + p.zip, p.want, p.recursive);
+            if (n == -2) continue;
+            folders++;
+            if (n > 0) files += n;
+        }
+        if (c.in_shadow) continue;
+        if (folders == 0) log_info(std::wstring(L"  ") + t.name + L": not present");
+        else log_info(std::wstring(L"  ") + t.name + L": " + std::to_wstring(files) + L" log files in " + std::to_wstring(folders) + L" folders");
+    }
+}
+
+DWORD read_small(Collect& c, const std::wstring& path, std::vector<uint8_t>& out, FILETIME& modified) {
+    std::unique_ptr<Source> src;
+    DWORD err = 0;
+    if (!c.offline) {
+        Apertura a = open_live(c, path);
+        src = std::move(a.src);
+        err = a.err;
+    } else {
+        if (c.in_shadow) {
+            src = open_direct(path, err);
+            if (!src && not_found(err)) return err;
+        }
+        if (!src) {
+            RawEntry e;
+            if (!c.offline->find(path.substr(c.system_root.size()), e)) return ERROR_FILE_NOT_FOUND;
+            std::wstring error;
+            src = open_raw_entry((*c.volumes)[0].raw, e.entry, error);
+        }
+    }
+    if (!src) return err ? err : ERROR_READ_FAULT;
+    if (src->size > 64ULL * 1024 * 1024) return ERROR_FILE_TOO_LARGE;
+    modified = src->modified;
+    return read_all(*src, out) ? 0 : ERROR_READ_FAULT;
+}
+
+std::string discord_user_id(const std::string& t) {
+    std::vector<std::string> stack;
+    std::string key;
+    for (size_t i = 0; i < t.size(); i++) {
+        const char ch = t[i];
+        if (ch == '"') {
+            std::string str;
+            size_t j = i + 1;
+            while (j < t.size() && t[j] != '"') {
+                if (t[j] == '\\' && j + 1 < t.size()) j++;
+                str += t[j++];
+            }
+            const size_t k = t.find_first_not_of(" \t\r\n", j + 1);
+            if (k != std::string::npos && t[k] == ':') {
+                key = str;
+                if (str == "id" && stack.size() == 3 && stack[1] == "scope" && stack[2] == "user") {
+                    size_t v = t.find_first_not_of(" \t\r\n", k + 1);
+                    if (v == std::string::npos) return {};
+                    if (t[v] == '"') v++;
+                    size_t w = v;
+                    while (w < t.size() && t[w] >= '0' && t[w] <= '9') w++;
+                    const std::string id = t.substr(v, w - v);
+                    return id.size() >= 15 && id.size() <= 21 ? id : std::string();
+                }
+            }
+            i = j;
+            continue;
+        }
+        if (ch == '{' || ch == '[') {
+            stack.push_back(key);
+            key.clear();
+        } else if (ch == '}' || ch == ']') {
+            if (!stack.empty()) stack.pop_back();
+            key.clear();
+        } else if (ch == ',') {
+            key.clear();
+        }
+    }
+    return {};
+}
+
+int collect_discord_ids(Collect& c, const std::vector<std::pair<std::wstring, std::wstring>>& profiles, const std::wstring& prefix) {
+    const std::pair<const wchar_t*, const wchar_t*> clients[] = {{L"Discord", L"discord"}, {L"Discord PTB", L"discordptb"}, {L"Discord Canary", L"discordcanary"}};
+    int found = 0;
+    if (c.medir) return 0;
+    for (const auto& [path, zip] : profiles) {
+        Json j;
+        j.begin_obj();
+        j.str("source", L"AppData\\Roaming\\<client>\\sentry\\scope_v3.json, scope.user.id (the file is not copied)");
+        j.begin_arr("clients");
+        int present = 0;
+        for (const auto& [name, folder] : clients) {
+            const std::wstring file = path + L"\\AppData\\Roaming\\" + folder + L"\\sentry\\scope_v3.json";
+            std::vector<uint8_t> data;
+            FILETIME modified{};
+            const DWORD err = read_small(c, file, data, modified);
+            if (err && not_found(err)) continue;
+            present++;
+            j.begin_obj();
+            j.str("client", name);
+            j.str("file", file);
+            if (err) {
+                j.null("user_id");
+                j.num("win32_error", err);
+                j.str("error", win32_message(err));
+            } else {
+                j.time("file_modified_utc", modified);
+                const std::string id = discord_user_id(std::string(data.begin(), data.end()));
+                if (id.empty()) j.null("user_id");
+                else {
+                    j.str("user_id", std::wstring(id.begin(), id.end()));
+                    found++;
+                }
+            }
+            j.end_obj();
+        }
+        j.end_arr();
+        j.end_obj();
+        if (present) collect_memory(c, L"extract:" + path + L" Discord", prefix + L"users/" + zip + L"/discord.json", j.text(), L"extract");
+    }
+    return found;
+}
+}
+
 void collect_system(Collect& c) {
     std::wstring win, program_data = L"C:\\ProgramData";
     if (c.offline) {
@@ -783,6 +991,16 @@ void collect_system(Collect& c) {
     collect_tree(c, program_data + L"\\Microsoft\\Windows Defender\\Support", L"defender/Support");
     collect_tree(c, program_data + L"\\Microsoft\\Windows Defender\\Scans\\History", L"defender/Scans/History");
     report_step(c, L"Windows Defender history", first);
+    first = c.manifest.files.size();
+    {
+        TreeOpts q;
+        q.skip_dumps = true;
+        q.max_size = 50ULL * 1024 * 1024;
+        const std::wstring quarantine = program_data + L"\\Microsoft\\Windows Defender\\Quarantine";
+        collect_tree(c, quarantine + L"\\Entries", L"defender/Quarantine/Entries", q);
+        collect_tree(c, quarantine + L"\\ResourceData", L"defender/Quarantine/ResourceData", q);
+    }
+    report_step(c, L"Windows Defender quarantine", first);
 
     log_info(L"WER reports, scheduled tasks and PCA");
     first = c.manifest.files.size();
@@ -813,6 +1031,37 @@ void collect_system(Collect& c) {
         collect_tree(c, p.path + L"\\AppData\\Local\\CrashDumps", u + L"/CrashDumps", dumps);
     }
     report_step(c, L"User profiles (" + std::to_wstring(c.manifest.profiles.size()) + L")", first);
+
+    log_info(L"Remote access logs");
+    first = c.manifest.files.size();
+    {
+        RemoteRoots r;
+        r.program_data = program_data;
+        r.program_files = c.system_root + L"\\Program Files";
+        r.program_files_x86 = c.system_root + L"\\Program Files (x86)";
+        if (!c.offline) {
+            PWSTR pf = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, 0, nullptr, &pf))) r.program_files = pf;
+            CoTaskMemFree(pf);
+            pf = nullptr;
+            if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX86, 0, nullptr, &pf))) r.program_files_x86 = pf;
+            CoTaskMemFree(pf);
+        }
+        for (const auto& p : c.manifest.profiles) r.profiles.emplace_back(p.path, p.zip_name);
+        collect_remote_logs(c, r, L"");
+    }
+    report_step(c, L"Remote access logs", first);
+
+    first = c.manifest.files.size();
+    {
+        std::vector<std::pair<std::wstring, std::wstring>> profiles;
+        for (const auto& p : c.manifest.profiles) profiles.emplace_back(p.path, p.zip_name);
+        const int ids = collect_discord_ids(c, profiles, L"");
+        log_info(L"Discord account IDs: " + std::to_wstring(ids));
+    }
+    report_step(c, L"Discord account IDs", first);
+
+    collect_system_dlls(c);
 
     collect_i30(c);
     collect_efi(c);
@@ -1206,7 +1455,7 @@ void collect_ntfs(Collect& c, NtfsVolume& v, bool solo_sistema) {
 namespace {
 
 #ifndef SS_SHADOW_LIMIT_MB
-#define SS_SHADOW_LIMIT_MB 1536
+#define SS_SHADOW_LIMIT_MB 3072
 #endif
 const size_t kShadowLimitCount = 5;
 const uint64_t kShadowLimitBytes = (uint64_t)SS_SHADOW_LIMIT_MB * 1024 * 1024;
@@ -1275,6 +1524,16 @@ void copy_shadow_small(Collect& s, NtfsVolume& v, const std::wstring& prefix) {
         collect_hive(s, p + L"\\AppData\\Local\\Microsoft\\Windows\\UsrClass.dat", z + L"/UsrClass.dat", false);
         collect_tree(s, p + L"\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine", z + L"/PSReadLine", plain);
     }
+
+    RemoteRoots r;
+    r.program_data = s.system_root + L"\\ProgramData";
+    r.program_files = s.system_root + L"\\Program Files";
+    r.program_files_x86 = s.system_root + L"\\Program Files (x86)";
+    for (const auto& u : users)
+        if (u.directory && !u.reparse) r.profiles.emplace_back(users_dir + L"\\" + u.name, u.name);
+    for (const wchar_t* name : {L"LocalService", L"NetworkService"}) r.profiles.emplace_back(win + L"\\ServiceProfiles\\" + name, name);
+    collect_remote_logs(s, r, prefix + L"/");
+    collect_discord_ids(s, r.profiles, prefix + L"/");
 }
 
 }
